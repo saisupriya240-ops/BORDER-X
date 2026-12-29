@@ -22,6 +22,16 @@ from border_x.events import (
     load_analytics_config,
     validate_events_export_path,
 )
+from border_x.incidents import (
+    IncidentConfigError,
+    IncidentEvaluationError,
+    IncidentExportContext,
+    IncidentExportError,
+    IncidentRuleEngine,
+    export_incidents_json,
+    load_incident_rules,
+    validate_incidents_export_path,
+)
 from border_x.tracking import PersonTracker, TrackingError
 from border_x.video_processor import VideoProcessingError, process_video
 
@@ -67,6 +77,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional path to export detected events as JSON.",
     )
     parser.add_argument(
+        "--incidents",
+        action="store_true",
+        help="Enable Phase 4 explainable incident scoring and deduplication (requires --track).",
+    )
+    parser.add_argument(
+        "--rules",
+        default=None,
+        help="Optional path to Phase 4 incident rules JSON configuration.",
+    )
+    parser.add_argument(
+        "--incidents-out",
+        default=None,
+        help="Optional path to export generated incidents as JSON (implies --incidents).",
+    )
+    parser.add_argument(
         "--model",
         default=DEFAULT_MODEL_NAME,
         help=f"YOLO model name or weights path (default: {DEFAULT_MODEL_NAME}).",
@@ -104,21 +129,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.events_out is not None and not args.track:
             raise ValueError("--events-out requires --track mode.")
 
+        enable_incidents = bool(args.incidents or args.incidents_out is not None or args.rules is not None)
+        if enable_incidents and not args.track:
+            raise ValueError("--incidents, --rules, and --incidents-out require --track mode.")
+
+        source_path = Path(args.input_video)
+        expected_video_out = Path(args.output_dir) / f"{source_path.stem}_processed.mp4"
+        protected = [source_path, expected_video_out]
+        if args.config is not None:
+            protected.append(Path(args.config))
+        if args.rules is not None:
+            protected.append(Path(args.rules))
+
         if args.events_out is not None:
-            source_path = Path(args.input_video)
-            expected_video_out = Path(args.output_dir) / f"{source_path.stem}_processed.mp4"
-            protected = [source_path, expected_video_out]
-            if args.config is not None:
-                protected.append(Path(args.config))
             validate_events_export_path(args.events_out, protected)
+        if args.incidents_out is not None:
+            inc_protected = [*protected]
+            if args.events_out is not None:
+                inc_protected.append(Path(args.events_out))
+            validate_incidents_export_path(args.incidents_out, inc_protected)
 
         detector: PersonDetector | None = None
         tracker: PersonTracker | None = None
         analytics_config = None
+        incident_engine: IncidentRuleEngine | None = None
 
         if args.track:
             if args.config is not None:
                 analytics_config = load_analytics_config(args.config)
+            if enable_incidents:
+                rules_cfg = load_incident_rules(args.rules) if args.rules is not None else None
+                incident_engine = IncidentRuleEngine(rules_cfg)
             tracker = PersonTracker(
                 model_name=args.model,
                 confidence=args.confidence,
@@ -133,7 +174,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 device=args.device,
             )
 
-        protected_video_targets = [Path(args.config)] if args.config is not None else []
+        protected_video_targets: list[Path] = []
+        if args.config is not None:
+            protected_video_targets.append(Path(args.config))
+        if args.rules is not None:
+            protected_video_targets.append(Path(args.rules))
+        if args.events_out is not None:
+            protected_video_targets.append(Path(args.events_out))
+        if args.incidents_out is not None:
+            protected_video_targets.append(Path(args.incidents_out))
+
         result = process_video(
             input_path=args.input_video,
             output_dir=args.output_dir,
@@ -142,15 +192,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             tracker=tracker,
             analytics_config=analytics_config,
             protected_paths=protected_video_targets,
+            incident_engine=incident_engine,
         )
 
         if args.events_out is not None:
             export_events_json(result.events, args.events_out)
+        if args.incidents_out is not None:
+            inc_context = IncidentExportContext(
+                source_video=source_path,
+                processed_video=expected_video_out,
+                analytics_config=args.config,
+                rules_config=args.rules,
+                events_json=args.events_out,
+                allow_overwrite=True,
+                authorized_target=args.incidents_out,
+            )
+            export_incidents_json(
+                result.incidents,
+                args.incidents_out,
+                context=inc_context,
+            )
     except (
         FileNotFoundError,
         ValueError,
         ConfigError,
         EventExportError,
+        IncidentConfigError,
+        IncidentEvaluationError,
+        IncidentExportError,
         DetectionError,
         TrackingError,
         VideoProcessingError,
@@ -159,12 +228,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     if args.track:
+        inc_part = f"| Incidents: {len(result.incidents)} " if enable_incidents else ""
         print(
             f"Processed {result.frames_processed} frames "
             f"({result.metadata.width}x{result.metadata.height} @ {result.metadata.fps:.2f} FPS) "
             f"| Tracked observations: {result.total_detections} "
             f"| Unique track IDs observed: {result.unique_track_ids} "
             f"| Events: {len(result.events)} "
+            f"{inc_part}"
             f"| Duration: {result.duration_seconds:.2f}s "
             f"| Processing FPS: {result.average_fps:.2f} "
             f"-> {result.output_path}"

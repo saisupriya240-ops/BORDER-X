@@ -7,6 +7,7 @@ AI-Based Intelligent Video Analytics Platform for Existing CCTV Infrastructure.
 - **Phase 1**: OpenCV `VideoCapture` / `VideoWriter` pipeline that reads recorded video sequentially, overlays frame numbers, preserves dimensions and approximate FPS, and exports MP4 output.
 - **Phase 2**: Optional Ultralytics YOLO person detection (COCO class ID `0`, `"person"`) using `yolo11n.pt` on CPU by default.
 - **Phase 3**: Optional ByteTrack person tracking (`--track`) with configurable polygon restricted-zone entry (`ZONE_ENTRY`) and directed line-crossing (`LINE_CROSSING`) event detection, plus optional JSON event export (`--events-out`).
+- **Phase 4**: Optional deterministic, explainable incident scoring and deduplication (`--incidents`, `--rules`, `--incidents-out`).
 
 ## Tested Environment
 
@@ -77,6 +78,18 @@ Example `config.json` (pixel coordinates):
 - **Line Crossing (`LINE_CROSSING`)**: Uses a per-track, per-line state machine over consecutive bottom-center positions. A crossing is confirmed only when the track traverses the **interior** of the finite segment (or touches the interior and emerges on the opposite side) and reaches the opposite stable side outside `tolerance` (pixels) with matching direction. Endpoint touches, endpoint bypasses, and jitter within `tolerance` do not trigger crossings.
 - **Observation Gap**: If a track is missing for more than `max_observation_gap_frames` (default `30` frames), its line-crossing history is reset so crossings are not inferred across long occlusions.
 - **Events & Export**: All events are observations (not verified threats) and are kept in memory / optionally exported atomically to JSON (`--events-out` is validated against source, output, and config paths).
+
+### Phase 4 (Explainable Risk Scoring & Incident Records)
+
+```powershell
+.\.venv\Scripts\python.exe -m border_x.cli path\to\input.mp4 --output-dir output --track --config config.json --incidents-out output\incidents.json
+```
+
+**Scoring & Severity Bands** (prototype operational priority categories, not probabilities or validated threat assessments):
+- Default base scores: `ZONE_ENTRY = 60`, `LINE_CROSSING = 45` (configurable via `--rules rules.json` with optional `geometry_adjustments`, clamped to `0–100`).
+- Severity bands: `LOW` (`0–24`), `MEDIUM` (`25–49`), `HIGH` (`50–74`), `CRITICAL` (`75–100`).
+- **Deduplication**: Uses an inclusive sliding inactivity window (`dedup_window_seconds`, default `10.0s`) with exact decimal timestamp comparison. Equivalent events sharing `(source_video, job_id, track_id, event_type, geometry_id, direction)` within the window merge into one incident, updating `latest_frame`, `latest_timestamp_seconds`, `observation_count`, and bounded `evidence_refs`.
+- **Track IDs**: `track_id` remains a temporary tracker-local identifier, not a real-world identity.
 
 ## Model Weights & Caching
 

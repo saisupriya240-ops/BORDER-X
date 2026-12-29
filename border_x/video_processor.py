@@ -15,6 +15,7 @@ import numpy as np
 if TYPE_CHECKING:
     from border_x.detection import PersonDetector
     from border_x.events import AnalyticsConfig, Event
+    from border_x.incidents import IncidentRuleEngine
     from border_x.tracking import PersonTracker, TrackedPerson
 
 DEFAULT_FPS = 30.0
@@ -46,6 +47,7 @@ class ProcessingResult:
     average_fps: float = 0.0
     unique_track_ids: int = 0
     events: tuple[Any, ...] = ()
+    incidents: tuple[Any, ...] = ()
 
 
 def extract_metadata(capture: cv2.VideoCapture) -> VideoMetadata:
@@ -200,6 +202,7 @@ def process_video(
     tracker: PersonTracker | None = None,
     analytics_config: AnalyticsConfig | None = None,
     protected_paths: Sequence[str | Path] = (),
+    incident_engine: IncidentRuleEngine | None = None,
 ) -> ProcessingResult:
     """Read a recorded video, optionally run person detection, overlay frame numbers, and write output."""
     source = Path(input_path)
@@ -218,6 +221,8 @@ def process_video(
     all_protected: list[str | Path] = [source, *protected_paths]
     if analytics_config is not None and analytics_config.source_path is not None:
         all_protected.append(analytics_config.source_path)
+    if incident_engine is not None and incident_engine.config.source_path is not None:
+        all_protected.append(incident_engine.config.source_path)
 
     validate_output_path_not_protected(output_path, all_protected)
 
@@ -320,6 +325,14 @@ def process_video(
 
         duration_seconds = time.perf_counter() - start_time
         average_fps = frames_processed / duration_seconds if duration_seconds > 0 else 0.0
+        incidents: list[Any] = []
+        if incident_engine is not None:
+            import uuid
+
+            job_id = uuid.uuid4().hex[:12]
+            incidents = incident_engine.evaluate_events(
+                all_events, source_video=str(source), job_id=job_id
+            )
         processing_succeeded = True
 
         result = ProcessingResult(
@@ -331,6 +344,7 @@ def process_video(
             average_fps=average_fps,
             unique_track_ids=len(seen_track_ids),
             events=tuple(all_events),
+            incidents=tuple(incidents),
         )
     finally:
         if writer is not None:
