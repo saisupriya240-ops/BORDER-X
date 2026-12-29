@@ -120,3 +120,100 @@ def test_cli_success_and_failure(tmp_path: Path) -> None:
 
     err_code = cli_main([str(tmp_path / "missing.mp4"), "--output-dir", str(output_dir)])
     assert err_code == 1
+
+
+def test_source_overwrite_prevented(tmp_path: Path) -> None:
+    input_path = _create_synthetic_video(tmp_path / "source.mp4", num_frames=4)
+    original_bytes = input_path.read_bytes()
+
+    with pytest.raises(VideoProcessingError, match="same as input video path"):
+        process_video(
+            input_path=input_path,
+            output_dir=tmp_path,
+            output_filename="source.mp4",
+        )
+
+    assert input_path.read_bytes() == original_bytes
+
+
+def test_invalid_fourcc_rejected(tmp_path: Path) -> None:
+    input_path = _create_synthetic_video(tmp_path / "sample.mp4", num_frames=2)
+    with pytest.raises(VideoProcessingError, match="Invalid FourCC codec"):
+        process_video(input_path=input_path, output_dir=tmp_path / "out", codec="mp4")
+
+
+def test_phase1_does_not_import_ultralytics(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    input_path = _create_synthetic_video(tmp_path / "phase1_only.mp4", num_frames=2)
+    out_dir = tmp_path / "out"
+    code = (
+        "import sys; "
+        "from border_x.video_processor import process_video; "
+        f"res = process_video(r'{input_path}', r'{out_dir}'); "
+        "assert res.frames_processed == 2; "
+        "assert 'ultralytics' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_writer_release_failure_after_success_raises(tmp_path: Path) -> None:
+    input_path = _create_synthetic_video(tmp_path / "release_fail.mp4", num_frames=2)
+    mock_writer = MagicMock(spec=cv2.VideoWriter)
+    mock_writer.isOpened.return_value = True
+    mock_writer.write.return_value = None
+    mock_writer.release.side_effect = RuntimeError("disk full on close")
+
+    with patch("border_x.video_processor.cv2.VideoWriter", return_value=mock_writer):
+        with pytest.raises(VideoProcessingError, match="Failed to finalize output video"):
+            process_video(input_path=input_path, output_dir=tmp_path / "out")
+
+    with patch("border_x.video_processor.cv2.VideoWriter", return_value=mock_writer):
+        exit_code = cli_main([str(input_path), "--output-dir", str(tmp_path / "out_cli")])
+        assert exit_code == 1
+
+
+def test_writer_release_failure_does_not_mask_original_error(tmp_path: Path) -> None:
+    input_path = _create_synthetic_video(tmp_path / "mask_check.mp4", num_frames=2)
+    mock_writer = MagicMock(spec=cv2.VideoWriter)
+    mock_writer.isOpened.return_value = True
+    mock_writer.write.side_effect = RuntimeError("original write failure")
+    mock_writer.release.side_effect = RuntimeError("secondary release failure")
+
+    with patch("border_x.video_processor.cv2.VideoWriter", return_value=mock_writer):
+        with pytest.raises(RuntimeError, match="original write failure"):
+            process_video(input_path=input_path, output_dir=tmp_path / "out")
+
+
+def test_hardlink_source_overwrite_prevented(tmp_path: Path) -> None:
+    import os
+
+    input_path = _create_synthetic_video(tmp_path / "source.mp4", num_frames=3)
+    original_bytes = input_path.read_bytes()
+    hardlink_dir = tmp_path / "out"
+    hardlink_dir.mkdir()
+    hardlink_path = hardlink_dir / "alias.mp4"
+
+    try:
+        os.link(input_path, hardlink_path)
+    except OSError as exc:
+        pytest.skip(f"Hard links not supported in this environment: {exc}")
+
+    with pytest.raises(VideoProcessingError, match="same as input video path"):
+        process_video(
+            input_path=input_path,
+            output_dir=hardlink_dir,
+            output_filename="alias.mp4",
+        )
+
+    assert input_path.read_bytes() == original_bytes
+
+
+def test_filesystem_oserror_translated(tmp_path: Path) -> None:
+    input_path = _create_synthetic_video(tmp_path / "perm.mp4", num_frames=2)
+
+    with patch.object(Path, "resolve", side_effect=PermissionError("access denied")):
+        with pytest.raises(VideoProcessingError, match="Filesystem error"):
+            process_video(input_path=input_path, output_dir=tmp_path / "out")
