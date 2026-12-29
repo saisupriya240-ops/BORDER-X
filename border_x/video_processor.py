@@ -7,13 +7,15 @@ import math
 import os
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Sequence
 
 import cv2
 import numpy as np
 
 if TYPE_CHECKING:
     from border_x.detection import PersonDetector
+    from border_x.events import AnalyticsConfig, Event
+    from border_x.tracking import PersonTracker, TrackedPerson
 
 DEFAULT_FPS = 30.0
 
@@ -42,6 +44,8 @@ class ProcessingResult:
     total_detections: int = 0
     duration_seconds: float = 0.0
     average_fps: float = 0.0
+    unique_track_ids: int = 0
+    events: tuple[Any, ...] = ()
 
 
 def extract_metadata(capture: cv2.VideoCapture) -> VideoMetadata:
@@ -88,12 +92,114 @@ def draw_frame_number(frame: np.ndarray, frame_number: int) -> np.ndarray:
     return annotated
 
 
+def _draw_tracking_and_events(
+    frame: np.ndarray,
+    tracked: Sequence[TrackedPerson],
+    analytics_config: AnalyticsConfig | None,
+    frame_events: Sequence[Event],
+) -> np.ndarray:
+    """Draw zones, lines, tracked person boxes with IDs, and event highlights."""
+    annotated = frame.copy()
+    event_track_ids = {ev.track_id for ev in frame_events}
+    event_geom_ids = {ev.geometry_id for ev in frame_events}
+
+    if analytics_config is not None:
+        for zone in analytics_config.zones:
+            pts = np.array(zone.vertices, dtype=np.int32).reshape((-1, 1, 2))
+            color = (0, 0, 255) if zone.zone_id in event_geom_ids else (0, 165, 255)
+            cv2.polylines(annotated, [pts], isClosed=True, color=color, thickness=2)
+            cv2.putText(
+                annotated,
+                zone.zone_id,
+                (zone.vertices[0][0], max(18, zone.vertices[0][1] - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+
+        for line in analytics_config.lines:
+            color = (0, 0, 255) if line.line_id in event_geom_ids else (255, 200, 0)
+            cv2.arrowedLine(annotated, line.start, line.end, color, 2, tipLength=0.04)
+            cv2.putText(
+                annotated,
+                line.line_id,
+                (line.start[0], max(18, line.start[1] - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+
+    for person in tracked:
+        box_color = (0, 0, 255) if person.track_id in event_track_ids else (0, 220, 0)
+        cv2.rectangle(annotated, (person.x1, person.y1), (person.x2, person.y2), box_color, 2)
+        label = f"ID:{person.track_id} {person.label} {person.confidence:.2f}"
+        cv2.putText(
+            annotated,
+            label,
+            (person.x1, max(18, person.y1 - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            box_color,
+            2,
+            cv2.LINE_AA,
+        )
+
+    if frame_events:
+        banner = "EVENT: " + ", ".join(f"{ev.event_type}({ev.geometry_id})" for ev in frame_events)
+        cv2.putText(
+            annotated,
+            banner,
+            (16, 68),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (0, 0, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+    return annotated
+
+
+def validate_output_path_not_protected(
+    output_path: str | Path,
+    protected_paths: Sequence[str | Path],
+) -> Path:
+    """Ensure output_path does not resolve to or alias any protected file."""
+    out = Path(output_path)
+    try:
+        out_resolved = out.resolve()
+        for prot in protected_paths:
+            prot_path = Path(prot)
+            prot_resolved = prot_path.resolve()
+            if out_resolved == prot_resolved:
+                raise VideoProcessingError(
+                    f"Output path cannot be the same as protected file: {out}"
+                )
+            if out_resolved.exists() and prot_resolved.exists():
+                if os.path.samefile(out_resolved, prot_resolved):
+                    raise VideoProcessingError(
+                        f"Output path refers to the same file as protected file: {out}"
+                    )
+    except OSError as exc:
+        raise VideoProcessingError(
+            f"Filesystem error while validating input/output paths: {exc}"
+        ) from exc
+    return out
+
+
 def process_video(
     input_path: str | Path,
     output_dir: str | Path,
     output_filename: str | None = None,
     codec: str = "mp4v",
     detector: PersonDetector | None = None,
+    tracker: PersonTracker | None = None,
+    analytics_config: AnalyticsConfig | None = None,
+    protected_paths: Sequence[str | Path] = (),
 ) -> ProcessingResult:
     """Read a recorded video, optionally run person detection, overlay frame numbers, and write output."""
     source = Path(input_path)
@@ -109,21 +215,11 @@ def process_video(
     filename = output_filename or f"{source.stem}_processed.mp4"
     output_path = target_dir / filename
 
-    try:
-        source_resolved = source.resolve()
-        output_resolved = output_path.resolve()
-        same_target = source_resolved == output_resolved
-        if not same_target and output_resolved.exists():
-            same_target = os.path.samefile(source_resolved, output_resolved)
-    except OSError as exc:
-        raise VideoProcessingError(
-            f"Filesystem error while validating input/output paths: {exc}"
-        ) from exc
+    all_protected: list[str | Path] = [source, *protected_paths]
+    if analytics_config is not None and analytics_config.source_path is not None:
+        all_protected.append(analytics_config.source_path)
 
-    if same_target:
-        raise VideoProcessingError(
-            f"Output path cannot be the same as input video path: {output_path}"
-        )
+    validate_output_path_not_protected(output_path, all_protected)
 
     capture: cv2.VideoCapture | None = None
     writer: cv2.VideoWriter | None = None
@@ -157,6 +253,16 @@ def process_video(
 
         frames_processed = 0
         total_detections = 0
+        seen_track_ids: set[int] = set()
+        all_events: list[Any] = []
+        evaluator = None
+        if tracker is not None:
+            tracker.reset()
+            if analytics_config is not None:
+                from border_x.events import EventEvaluator
+
+                evaluator = EventEvaluator(analytics_config)
+
         while True:
             ret, frame = capture.read()
             if not ret or frame is None:
@@ -164,7 +270,31 @@ def process_video(
 
             frames_processed += 1
             annotated = frame
-            if detector is not None:
+            if tracker is not None:
+                from border_x.tracking import TrackingError
+
+                try:
+                    tracked = tracker.track(annotated)
+                except TrackingError:
+                    raise
+                except Exception as exc:
+                    raise VideoProcessingError(
+                        f"Tracking failed on frame {frames_processed}: {exc}"
+                    ) from exc
+
+                total_detections += len(tracked)
+                seen_track_ids.update(p.track_id for p in tracked)
+                frame_events: list[Any] = []
+                if evaluator is not None:
+                    timestamp_seconds = (frames_processed - 1) / metadata.fps
+                    frame_events = evaluator.evaluate_frame(
+                        tracked, frames_processed, timestamp_seconds
+                    )
+                    all_events.extend(frame_events)
+                annotated = _draw_tracking_and_events(
+                    annotated, tracked, analytics_config, frame_events
+                )
+            elif detector is not None:
                 from border_x.detection import DetectionError, draw_detections
 
                 try:
@@ -199,6 +329,8 @@ def process_video(
             total_detections=total_detections,
             duration_seconds=duration_seconds,
             average_fps=average_fps,
+            unique_track_ids=len(seen_track_ids),
+            events=tuple(all_events),
         )
     finally:
         if writer is not None:

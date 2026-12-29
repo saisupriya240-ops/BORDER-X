@@ -126,7 +126,7 @@ def test_source_overwrite_prevented(tmp_path: Path) -> None:
     input_path = _create_synthetic_video(tmp_path / "source.mp4", num_frames=4)
     original_bytes = input_path.read_bytes()
 
-    with pytest.raises(VideoProcessingError, match="same as input video path"):
+    with pytest.raises(VideoProcessingError, match="protected file"):
         process_video(
             input_path=input_path,
             output_dir=tmp_path,
@@ -201,7 +201,7 @@ def test_hardlink_source_overwrite_prevented(tmp_path: Path) -> None:
     except OSError as exc:
         pytest.skip(f"Hard links not supported in this environment: {exc}")
 
-    with pytest.raises(VideoProcessingError, match="same as input video path"):
+    with pytest.raises(VideoProcessingError, match="protected file"):
         process_video(
             input_path=input_path,
             output_dir=hardlink_dir,
@@ -217,3 +217,155 @@ def test_filesystem_oserror_translated(tmp_path: Path) -> None:
     with patch.object(Path, "resolve", side_effect=PermissionError("access denied")):
         with pytest.raises(VideoProcessingError, match="Filesystem error"):
             process_video(input_path=input_path, output_dir=tmp_path / "out")
+
+
+def test_output_cannot_overwrite_config_file(tmp_path: Path) -> None:
+    input_path = _create_synthetic_video(tmp_path / "clip.mp4", num_frames=2)
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"zones": [], "lines": []}', encoding="utf-8")
+    original_bytes = cfg.read_bytes()
+
+    with patch("border_x.video_processor.cv2.VideoWriter") as writer_cls:
+        with pytest.raises(VideoProcessingError, match="protected file"):
+            process_video(
+                input_path=input_path,
+                output_dir=tmp_path,
+                output_filename="config.json",
+                protected_paths=[cfg],
+            )
+    writer_cls.assert_not_called()
+    assert cfg.read_bytes() == original_bytes
+
+
+def test_direct_api_protects_loaded_analytics_config_without_protected_paths(tmp_path: Path) -> None:
+    from border_x.events import load_analytics_config
+
+    input_path = _create_synthetic_video(tmp_path / "clip.mp4", num_frames=2)
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"zones": [], "lines": []}', encoding="utf-8")
+    original_bytes = cfg.read_bytes()
+    loaded_cfg = load_analytics_config(cfg)
+    assert loaded_cfg.source_path == cfg.resolve()
+
+    with patch("border_x.video_processor.cv2.VideoWriter") as writer_cls:
+        with pytest.raises(VideoProcessingError, match="protected file"):
+            process_video(
+                input_path=input_path,
+                output_dir=tmp_path,
+                output_filename="config.json",
+                analytics_config=loaded_cfg,
+            )
+    writer_cls.assert_not_called()
+    assert cfg.read_bytes() == original_bytes
+
+
+def test_direct_api_protects_loaded_analytics_config_alias(tmp_path: Path) -> None:
+    import os
+    from border_x.events import load_analytics_config
+
+    input_path = _create_synthetic_video(tmp_path / "clip.mp4", num_frames=2)
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"zones": [], "lines": []}', encoding="utf-8")
+    original_bytes = cfg.read_bytes()
+    loaded_cfg = load_analytics_config(cfg)
+
+    alias = tmp_path / "alias.mp4"
+    try:
+        os.link(cfg, alias)
+    except OSError:
+        try:
+            os.symlink(cfg, alias)
+        except OSError as exc:
+            pytest.skip(f"Hard links and symlinks not supported in this environment: {exc}")
+
+    with patch("border_x.video_processor.cv2.VideoWriter") as writer_cls:
+        with pytest.raises(VideoProcessingError, match="protected file"):
+            process_video(
+                input_path=input_path,
+                output_dir=tmp_path,
+                output_filename="alias.mp4",
+                analytics_config=loaded_cfg,
+            )
+    writer_cls.assert_not_called()
+    assert cfg.read_bytes() == original_bytes
+
+
+def test_manual_analytics_config_without_source_path_works(tmp_path: Path) -> None:
+    from border_x.events import AnalyticsConfig
+
+    input_path = _create_synthetic_video(tmp_path / "clip.mp4", num_frames=2)
+    manual_cfg = AnalyticsConfig()
+    assert manual_cfg.source_path is None
+
+    result = process_video(
+        input_path=input_path,
+        output_dir=tmp_path / "out",
+        analytics_config=manual_cfg,
+    )
+    assert result.output_path.exists()
+    assert result.frames_processed == 2
+
+
+def test_cli_protects_config_without_events_out(tmp_path: Path) -> None:
+    input_path = _create_synthetic_video(tmp_path / "clip.mp4", num_frames=2)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    cfg = out_dir / "clip_processed.mp4"
+    cfg.write_text('{"zones": [], "lines": []}', encoding="utf-8")
+    original_bytes = cfg.read_bytes()
+
+    with patch("border_x.cli.PersonTracker") as tracker_cls, patch(
+        "border_x.video_processor.cv2.VideoWriter"
+    ) as writer_cls:
+        code = cli_main(
+            [str(input_path), "--track", "--config", str(cfg), "--output-dir", str(out_dir)]
+        )
+    assert code == 1
+    tracker_cls.assert_called_once()
+    writer_cls.assert_not_called()
+    assert cfg.read_bytes() == original_bytes
+
+
+
+
+
+
+
+
+def test_output_cannot_overwrite_config_hardlink_or_symlink(tmp_path: Path) -> None:
+    import os
+
+    input_path = _create_synthetic_video(tmp_path / "clip.mp4", num_frames=2)
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"zones": [], "lines": []}', encoding="utf-8")
+    original_bytes = cfg.read_bytes()
+
+    alias = tmp_path / "alias.mp4"
+    created = False
+    try:
+        os.link(cfg, alias)
+        created = True
+    except OSError:
+        try:
+            os.symlink(cfg, alias)
+            created = True
+        except OSError as exc:
+            pytest.skip(f"Hard links and symlinks not supported in this environment: {exc}")
+
+    assert created
+    with patch("border_x.video_processor.cv2.VideoWriter") as writer_cls:
+        with pytest.raises(VideoProcessingError, match="protected file"):
+            process_video(
+                input_path=input_path,
+                output_dir=tmp_path,
+                output_filename="alias.mp4",
+                protected_paths=[cfg],
+            )
+    writer_cls.assert_not_called()
+    assert cfg.read_bytes() == original_bytes
+
+
+
+
+
+

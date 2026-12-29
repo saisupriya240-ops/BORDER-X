@@ -6,6 +6,7 @@ AI-Based Intelligent Video Analytics Platform for Existing CCTV Infrastructure.
 
 - **Phase 1**: OpenCV `VideoCapture` / `VideoWriter` pipeline that reads recorded video sequentially, overlays frame numbers, preserves dimensions and approximate FPS, and exports MP4 output.
 - **Phase 2**: Optional Ultralytics YOLO person detection (COCO class ID `0`, `"person"`) using `yolo11n.pt` on CPU by default.
+- **Phase 3**: Optional ByteTrack person tracking (`--track`) with configurable polygon restricted-zone entry (`ZONE_ENTRY`) and directed line-crossing (`LINE_CROSSING`) event detection, plus optional JSON event export (`--events-out`).
 
 ## Tested Environment
 
@@ -42,6 +43,40 @@ Optional detection flags:
 - `--device`: Inference device, e.g. `cpu` or `0` (default: `cpu`)
 
 Processed videos are saved to `<output-dir>/<input_stem>_processed.mp4` (default `output/`). The CLI reports frame-level **Person observations** (total detections summed across frames, not unique tracked people) and **Processing FPS** (frames per second achieved during processing).
+
+### Phase 3 (ByteTrack Person Tracking & Zone/Line Events)
+
+```powershell
+.\.venv\Scripts\python.exe -m border_x.cli path\to\input.mp4 --output-dir output --track --config config.json --events-out output\events.json
+```
+
+Example `config.json` (pixel coordinates):
+
+```json
+{
+  "zones": [
+    {
+      "id": "restricted_a",
+      "vertices": [[100, 100], [300, 100], [300, 240], [100, 240]]
+    }
+  ],
+  "lines": [
+    {
+      "id": "gate_1",
+      "start": [200, 50],
+      "end": [200, 240],
+      "tolerance": 5.0
+    }
+  ]
+}
+```
+
+**Tracking & Event Notes / Limitations**:
+- **Track IDs**: ByteTrack IDs are local to a single video-processing job (reset automatically between jobs) and are **not** real-world identities; IDs may reset after occlusion or re-entry.
+- **Zone Entry (`ZONE_ENTRY`)**: Uses the bounding-box bottom-center point. Emits once on transition from outside to inside (including if a track is first observed inside the zone), deduplicates while staying inside, and re-emits on re-entry after exit.
+- **Line Crossing (`LINE_CROSSING`)**: Uses a per-track, per-line state machine over consecutive bottom-center positions. A crossing is confirmed only when the track traverses the **interior** of the finite segment (or touches the interior and emerges on the opposite side) and reaches the opposite stable side outside `tolerance` (pixels) with matching direction. Endpoint touches, endpoint bypasses, and jitter within `tolerance` do not trigger crossings.
+- **Observation Gap**: If a track is missing for more than `max_observation_gap_frames` (default `30` frames), its line-crossing history is reset so crossings are not inferred across long occlusions.
+- **Events & Export**: All events are observations (not verified threats) and are kept in memory / optionally exported atomically to JSON (`--events-out` is validated against source, output, and config paths).
 
 ## Model Weights & Caching
 
