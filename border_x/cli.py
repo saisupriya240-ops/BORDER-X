@@ -148,6 +148,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.events_out is not None:
                 inc_protected.append(Path(args.events_out))
             validate_incidents_export_path(args.incidents_out, inc_protected)
+            # Fail early before processing. Exclusive publication enforces this again.
+            if Path(args.incidents_out).exists():
+                raise IncidentExportError(f"Incidents output file already exists: {args.incidents_out}")
 
         detector: PersonDetector | None = None
         tracker: PersonTracker | None = None
@@ -204,8 +207,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 analytics_config=args.config,
                 rules_config=args.rules,
                 events_json=args.events_out,
-                allow_overwrite=True,
-                authorized_target=args.incidents_out,
             )
             export_incidents_json(
                 result.incidents,

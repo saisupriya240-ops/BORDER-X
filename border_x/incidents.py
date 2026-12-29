@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 import json
 import math
@@ -368,41 +368,83 @@ def validate_incidents_export_path(
     return out_path
 
 
+class _Omitted:
+    """Distinct from an explicitly absent job resource (None)."""
+
+
+_OMITTED = _Omitted()
+
+
+@dataclass
+class _Publication:
+    # Private to one context. Constructing or copying via dataclasses.replace
+    # cannot authorize replacement of a pre-existing report.
+    identity: tuple[int, int, int, int] | None = None
+
+
+def _identity(path: Path) -> tuple[int, int, int, int]:
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 @dataclass(frozen=True)
 class IncidentExportContext:
-    """Required context specifying protected paths for safe incident JSON export."""
+    """Job paths and optional authority to refresh a report created by this context."""
 
     source_video: str | Path
     processed_video: str | Path | None = None
-    analytics_config: str | Path | None = None
-    rules_config: str | Path | None = None
-    events_json: str | Path | None = None
+    analytics_config: str | Path | None | _Omitted = _OMITTED
+    rules_config: str | Path | None | _Omitted = _OMITTED
+    events_json: str | Path | None | _Omitted = _OMITTED
     extra_protected: tuple[str | Path, ...] = ()
     allow_overwrite: bool = False
     authorized_target: str | Path | None = None
+    _publication: _Publication = field(default_factory=_Publication, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.allow_overwrite, bool):
+            raise IncidentExportError("allow_overwrite must be a boolean.")
         if self.allow_overwrite:
             if self.processed_video is None:
-                raise IncidentExportError(
-                    "allow_overwrite=True requires full job context including processed_video."
-                )
+                raise IncidentExportError("Replacement requires processed_video.")
             if self.authorized_target is None:
-                raise IncidentExportError(
-                    "allow_overwrite=True requires an explicit authorized_target."
-                )
+                raise IncidentExportError("Replacement requires authorized_target.")
+            for name in ("analytics_config", "rules_config", "events_json"):
+                if getattr(self, name) is _OMITTED:
+                    raise IncidentExportError(f"Declare {name} explicitly (None if absent).")
+
+        # Pin relative names to this job even if the working directory changes.
+        for name in ("source_video", "processed_video", "analytics_config",
+                     "rules_config", "events_json", "authorized_target"):
+            value = getattr(self, name)
+            if name != "source_video" and (value is None or value is _OMITTED):
+                continue
+            object.__setattr__(self, name, self._job_path(value, name))
+        object.__setattr__(self, "extra_protected", tuple(
+            self._job_path(item, "extra_protected") for item in self.extra_protected
+        ))
+
+    @staticmethod
+    def _job_path(value: object, name: str) -> Path:
+        if not isinstance(value, (str, Path)) or not str(value).strip():
+            raise IncidentExportError(f"{name} must be a non-empty path.")
+        return Path(value).absolute()
 
     def protected_paths(self) -> list[str | Path]:
         paths: list[str | Path] = [self.source_video, *self.extra_protected]
-        for item in (
-            self.processed_video,
-            self.analytics_config,
-            self.rules_config,
-            self.events_json,
-        ):
-            if item is not None:
+        for item in (self.processed_video, self.analytics_config, self.rules_config, self.events_json):
+            if isinstance(item, (str, Path)):
                 paths.append(item)
         return paths
+
+
+def _publish_new(staged: Path, destination: Path) -> None:
+    """Publish a closed sibling without ever replacing a competing entry."""
+    if os.name == "nt":
+        # Windows rename fails if the destination exists. POSIX rename replaces it.
+        os.rename(staged, destination)
+    else:
+        os.link(staged, destination)
 
 
 def export_incidents_json(
@@ -410,75 +452,56 @@ def export_incidents_json(
     output_path: str | Path,
     context: IncidentExportContext,
 ) -> Path:
-    """Safely validate destination against required context and atomically write incidents JSON."""
+    """Create a report exclusively, or refresh this context's own prior publication."""
     if not isinstance(context, IncidentExportContext):
         raise IncidentExportError("context must be an IncidentExportContext instance.")
 
-    auto_protected: list[str | Path] = context.protected_paths()
-    for inc in incidents:
-        if inc.source_video:
-            auto_protected.append(inc.source_video)
-
-    path = validate_incidents_export_path(output_path, auto_protected)
-    if context.allow_overwrite:
-        assert context.authorized_target is not None
-        try:
-            if path.resolve() != Path(context.authorized_target).resolve():
-                raise IncidentExportError(
-                    f"Output path '{path}' does not match authorized_target '{context.authorized_target}'."
-                )
-        except OSError as exc:
-            raise IncidentExportError(
-                f"Filesystem error while validating authorized_target: {exc}"
-            ) from exc
-
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise IncidentExportError(
-            f"Failed to create directory for incidents JSON '{path.parent}': {exc}"
-        ) from exc
+    protected = context.protected_paths()
+    protected.extend(inc.source_video for inc in incidents if inc.source_video)
+    path = Path(output_path).absolute()
+    validate_incidents_export_path(path, protected)
+    if context.allow_overwrite and path != context.authorized_target:
+        raise IncidentExportError("Output path does not match authorized_target.")
 
     try:
         payload = json.dumps([inc.to_dict() for inc in incidents], indent=2, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise IncidentExportError(f"Failed to serialize incidents to strict JSON: {exc}") from exc
-    if context.allow_overwrite:
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=".border_x_incidents_",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = tmp_file.name
-                tmp_file.write(payload)
-            os.replace(tmp_path, path)
-            tmp_path = None
-        except OSError as exc:
-            raise IncidentExportError(f"Failed to write incidents JSON to '{path}': {exc}") from exc
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-    else:
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        except FileExistsError as exc:
-            raise IncidentExportError(
-                f"Incidents output file already exists (no-overwrite mode): {path}"
-            ) from exc
-        except OSError as exc:
-            raise IncidentExportError(f"Failed to write incidents JSON to '{path}': {exc}") from exc
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as out_file:
-                out_file.write(payload)
-        except OSError as exc:
-            raise IncidentExportError(f"Failed to write incidents JSON to '{path}': {exc}") from exc
 
-    return path
+    previous = context._publication.identity if context.allow_overwrite else None
+    staged: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=".border_x_incidents_", suffix=".tmp", delete=False,
+        ) as tmp_file:
+            staged = Path(tmp_file.name)
+            tmp_file.write(payload)
+
+        # Close before publication for Windows. Check aliases again after staging.
+        validate_incidents_export_path(path, protected)
+        identity = _identity(staged) if context.allow_overwrite else None
+        if previous is None:
+            _publish_new(staged, path)
+            if os.name == "nt":
+                staged = None  # rename consumed the staging name
+        else:
+            if path.is_symlink() or not previous[1] or _identity(path) != previous:
+                raise IncidentExportError("Authorized incident report changed since publication.")
+            os.replace(staged, path)
+            staged = None
+        if context.allow_overwrite:
+            context._publication.identity = identity
+    except FileExistsError as exc:
+        raise IncidentExportError(f"Incidents output file already exists: {path}") from exc
+    except OSError as exc:
+        raise IncidentExportError(f"Failed to write incidents JSON to '{path}': {exc}") from exc
+    finally:
+        # Never unlink the destination, even when another publisher won the race.
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError as exc:
+                raise IncidentExportError(f"Failed to clean up staged report '{staged}': {exc}") from exc
+    return Path(output_path)

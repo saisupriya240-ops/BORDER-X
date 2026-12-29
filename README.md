@@ -91,6 +91,48 @@ Example `config.json` (pixel coordinates):
 - **Deduplication**: Uses an inclusive sliding inactivity window (`dedup_window_seconds`, default `10.0s`) with exact decimal timestamp comparison. Equivalent events sharing `(source_video, job_id, track_id, event_type, geometry_id, direction)` within the window merge into one incident, updating `latest_frame`, `latest_timestamp_seconds`, `observation_count`, and bounded `evidence_refs`.
 - **Track IDs**: `track_id` remains a temporary tracker-local identifier, not a real-world identity.
 
+#### Incident report safety
+
+Choose a fresh path for each CLI run. `--incidents-out` refuses an existing destination
+before video processing. The exporter also enforces exclusive creation at publication
+time, so two jobs racing for the same path cannot both publish.
+
+For a single Python export, use `IncidentExportContext(source_video=source)` and
+pass any other job files that need protection. To refresh a report during one job,
+create an overwrite-enabled context **before the first export** and reuse that same
+object. Supply the actual source, processed video, and report target. Explicitly pass
+each optional job path or `None` if that resource is absent. Use `extra_protected`
+for additional files.
+
+```python
+from border_x.incidents import IncidentExportContext, export_incidents_json
+
+report = "output/incident-review.json"
+context = IncidentExportContext(
+    source_video="input.mp4",
+    processed_video="output/input_processed.mp4",
+    analytics_config="config.json",
+    rules_config=None,
+    events_json=None,
+    allow_overwrite=True,
+    authorized_target=report,
+)
+export_incidents_json([], report, context)  # exclusive first publication
+export_incidents_json(result.incidents, report, context)  # same job and context
+```
+
+A pathname alone cannot authorize replacement. A fresh context cannot take over an
+existing report, even after a process restart. Refresh checks the previous publication's
+file identity, size and modification time. Use one writer per refresh context and a
+trusted output directory. The check and replacement are separate filesystem operations,
+so do not allow external edits during refresh.
+
+The exporter closes a temporary sibling before publishing. First publication uses
+a non-replacing rename on Windows and a hard link on POSIX (requires hard-link support).
+Authorized refresh uses atomic replacement. A write failure leaves the previous report
+intact or the new destination absent. On failure, retry with the same context after
+resolving the underlying I/O error.
+
 ## Model Weights & Caching
 
 When `--detect` is used with a pretrained model name such as `yolo11n.pt`, Ultralytics automatically downloads the weights on first use (if not already present) and caches them locally in the Ultralytics cache/current working directory. Downloaded `.pt` weights, generated videos, and temporary files are excluded from Git via `.gitignore`.

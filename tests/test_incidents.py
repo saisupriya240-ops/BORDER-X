@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Barrier
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -175,9 +180,24 @@ def test_incidents_json_export_and_protections(tmp_path: Path) -> None:
     with pytest.raises(IncidentExportError, match="protected file"):
         validate_incidents_export_path(protected, [protected])
 
+    target = tmp_path / "fail.json"
+    publish_op = "os.rename" if os.name == "nt" else "os.link"
+    with patch(publish_op, side_effect=PermissionError("denied")):
+        with pytest.raises(IncidentExportError, match="Failed to write incidents JSON"):
+            export_incidents_json(incs, target, context=ctx)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".border_x_incidents_*.tmp"))
+
+    refresh = _refresh_context(target)
+    export_incidents_json([], target, refresh)
+    original = target.read_bytes()
     with patch("border_x.incidents.os.replace", side_effect=PermissionError("denied")):
         with pytest.raises(IncidentExportError, match="Failed to write incidents JSON"):
-            export_incidents_json(incs, tmp_path / "fail.json", context=ctx)
+            export_incidents_json(incs, target, refresh)
+    assert target.read_bytes() == original
+    assert not list(tmp_path.glob(".border_x_incidents_*.tmp"))
+    export_incidents_json(incs, target, refresh)
+    assert json.loads(target.read_text()) == loaded
 
 
 def test_end_to_end_pipeline_and_cli_with_incidents(tmp_path: Path) -> None:
@@ -217,6 +237,13 @@ def test_end_to_end_pipeline_and_cli_with_incidents(tmp_path: Path) -> None:
     assert len(incs) == 1
     assert incs[0]["event_type"] == "ZONE_ENTRY"
     assert incs[0]["severity"] == "HIGH"
+
+    # A subsequent CLI run cannot claim an earlier job's destination.
+    original = inc_out.read_bytes()
+    with patch("border_x.cli.PersonTracker") as tracker:
+        assert cli_main([str(video), "--track", "--incidents-out", str(inc_out)]) == 1
+        tracker.assert_not_called()
+    assert inc_out.read_bytes() == original
 
     # Incompatible flag check
     assert cli_main([str(video), "--incidents"]) == 1
@@ -271,48 +298,154 @@ def test_bx_p4_01b_incomplete_overwrite_context_rejected(tmp_path: Path) -> None
             allow_overwrite=True,
         )
 
-    # Authorized replacement of matching target succeeds
-    ctx = IncidentExportContext(
-        source_video=tmp_path / "src.mp4",
-        processed_video=tmp_path / "out.mp4",
-        allow_overwrite=True,
-        authorized_target=target,
+    for missing in ("analytics_config", "rules_config", "events_json"):
+        resources = dict.fromkeys(("analytics_config", "rules_config", "events_json"))
+        del resources[missing]
+        with pytest.raises(IncidentExportError, match=missing):
+            IncidentExportContext(
+                tmp_path / "src.mp4", tmp_path / "out.mp4", **resources,
+                allow_overwrite=True, authorized_target=target,
+            )
+
+
+def _refresh_context(target: Path) -> IncidentExportContext:
+    return IncidentExportContext(
+        source_video=target.parent / "src.mp4",
+        processed_video=target.parent / "out.mp4",
+        analytics_config=None, rules_config=None, events_json=None,
+        allow_overwrite=True, authorized_target=target,
     )
-    export_incidents_json([], target, context=ctx)
-    export_incidents_json([], target, context=ctx)
-    assert json.loads(target.read_text(encoding="utf-8")) == []
+
+
+def test_authorization_is_bound_to_prior_publication(tmp_path: Path) -> None:
+    target = tmp_path / "report.json"
+    ctx = _refresh_context(target)
+    with pytest.raises(IncidentExportError, match="authorized_target"):
+        export_incidents_json([], tmp_path / "other.json", ctx)
+    export_incidents_json([], target, ctx)
+    with pytest.raises(IncidentExportError, match="already exists"):
+        export_incidents_json([], target, _refresh_context(target))
+    rows = IncidentRuleEngine().evaluate_events([_ev()], str(ctx.source_video))
+    export_incidents_json(rows, target, ctx)
+    assert json.loads(target.read_text())[0]["incident_id"] == rows[0].incident_id
+    export_incidents_json([], target, ctx)
+    assert target.read_bytes() == b"[]"
+    stranger = tmp_path / "other.json"
+    stranger.write_bytes(b"other writer")
+    os.replace(stranger, target)
+    with pytest.raises(IncidentExportError, match="changed"):
+        export_incidents_json(rows, target, ctx)
+    assert target.read_bytes() == b"other writer"
+    assert not list(tmp_path.glob(".border_x_incidents_*.tmp"))
+
+
+@pytest.mark.parametrize("nonempty", [False, True])
+@pytest.mark.parametrize("alias", ["direct", "hardlink", "resolved"])
+def test_all_job_files_protected(tmp_path: Path, alias: str, nonempty: bool) -> None:
+    paths = [tmp_path / name for name in
+             ("src.mp4", "out.mp4", "config.json", "rules.json", "events.json", "extra.json")]
+    rows = IncidentRuleEngine().evaluate_events([_ev()], str(paths[0])) if nonempty else []
+    for file in paths:
+        original = file.name.encode()
+        file.write_bytes(original)
+        target = file
+        if alias == "hardlink":
+            target = tmp_path / ("alias-" + file.name)
+            try:
+                os.link(file, target)
+            except OSError as exc:
+                pytest.skip(f"Hard links unavailable: {exc}")
+        if alias == "resolved":
+            target = tmp_path / "nested" / ".." / file.name
+        ctx = IncidentExportContext(
+            *paths[:5], extra_protected=(paths[5],), allow_overwrite=True, authorized_target=target
+        )
+        with pytest.raises(IncidentExportError, match="protected file"):
+            export_incidents_json(rows, target, ctx)
+        assert file.read_bytes() == original
+        if alias == "hardlink":
+            assert file.samefile(target)
+        # Even explicitly declaring optional paths absent cannot authorize an existing file.
+        if file in paths[2:]:
+            with pytest.raises(IncidentExportError, match="already exists"):
+                export_incidents_json(rows, file, _refresh_context(file))
+            assert file.read_bytes() == original
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_partial_write_never_publishes_and_retry_succeeds(tmp_path: Path, refresh: bool) -> None:
+    target = tmp_path / "report.json"
+    ctx = _refresh_context(target) if refresh else IncidentExportContext(tmp_path / "src.mp4")
+    if refresh:
+        export_incidents_json([], target, ctx)
+    rows = IncidentRuleEngine().evaluate_events([_ev()], str(ctx.source_video))
+    create = tempfile.NamedTemporaryFile
+
+    @contextmanager
+    def failing_file(**kwargs):
+        with create(**kwargs) as staged:
+            def partial(payload):
+                staged.file.write(payload[:1])
+                staged.file.flush()
+                assert Path(staged.name).read_bytes() == b"["
+                assert target.read_bytes() == b"[]" if refresh else not target.exists()
+                raise OSError("disk full")
+            staged.write = partial
+            yield staged
+
+    with patch("border_x.incidents.tempfile.NamedTemporaryFile", failing_file):
+        with pytest.raises(IncidentExportError, match="disk full"):
+            export_incidents_json(rows, target, ctx)
+    assert target.read_bytes() == b"[]" if refresh else not target.exists()
+    assert not list(tmp_path.glob(".border_x_incidents_*.tmp"))
+    export_incidents_json(rows, target, ctx)
+    assert json.loads(target.read_text())[0]["job_id"] == rows[0].job_id
+
+
+def test_failed_publisher_does_not_remove_competing_report(tmp_path: Path) -> None:
+    target = tmp_path / "report.json"
+    ctx = IncidentExportContext(tmp_path / "src.mp4")
+    winner = b'[{"job_id":"winner"}]'
+
+    def other_writer_wins(staged, destination):
+        destination.write_bytes(winner)
+        raise FileExistsError("destination claimed")
+
+    with patch("border_x.incidents._publish_new", other_writer_wins):
+        with pytest.raises(IncidentExportError, match="already exists"):
+            export_incidents_json([], target, ctx)
+    assert target.read_bytes() == winner
+    assert not list(tmp_path.glob(".border_x_incidents_*.tmp"))
 
 
 def test_bx_p4_07_concurrent_no_overwrite_race(tmp_path: Path) -> None:
-    import threading
+    from border_x import incidents
 
-    target = tmp_path / "race_incidents.json"
-    ctx = IncidentExportContext(source_video=tmp_path / "src.mp4", allow_overwrite=False)
-    barrier = threading.Barrier(2)
-    results: list[str] = []
-    errors: list[Exception] = []
+    target = tmp_path / "race.json"
+    ctx = IncidentExportContext(source_video=tmp_path / "src.mp4")
+    barrier = Barrier(4, timeout=10)
+    publish = incidents._publish_new
 
-    def _worker(tag: str) -> None:
+    def synchronized_publish(staged, destination):
+        assert json.loads(staged.read_text())[0]["job_id"]
+        assert not destination.exists()
         barrier.wait()
+        publish(staged, destination)
+
+    def worker(tag):
+        rows = IncidentRuleEngine().evaluate_events([_ev()], str(ctx.source_video), job_id=tag)
         try:
-            export_incidents_json([], target, context=ctx)
-            results.append(tag)
+            export_incidents_json(rows, target, context=ctx)
         except IncidentExportError as exc:
-            errors.append(exc)
+            assert "already exists" in str(exc)
+            return None
+        return tag
 
-    t1 = threading.Thread(target=_worker, args=("t1",))
-    t2 = threading.Thread(target=_worker, args=("t2",))
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-
-    assert len(results) == 1
-    assert len(errors) == 1
-    assert target.exists()
-    # No leftover temp files
-    leftovers = list(tmp_path.glob(".border_x_incidents_*.tmp"))
-    assert leftovers == []
+    with patch.object(incidents, "_publish_new", synchronized_publish):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            winners = [tag for tag in pool.map(worker, "ABCD") if tag is not None]
+    assert winners == [json.loads(target.read_text())[0]["job_id"]]
+    assert not list(tmp_path.glob(".border_x_incidents_*.tmp"))
 
 
 def test_bx_p4_02_out_of_order_chronology_rejected() -> None:
